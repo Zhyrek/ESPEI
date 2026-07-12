@@ -23,7 +23,8 @@ mcmc:
 the global pycalphad backend, so every equilibrium/calculate call in every
 residual accelerates, and (b) swaps the stock `ZPFResidual` and
 `FixedConfigurationPropertyResidual` for their batched subclasses in the
-pluggable residual registry. ZPF likelihoods evaluate all tie-line vertex
+pluggable residual registry (three residual types: ZPF, fixed-configuration
+thermochemical, activity). ZPF likelihoods evaluate all tie-line vertex
 equilibria in a few batched solver launches instead of one Workspace solve
 per vertex; fixed-configuration thermochemical likelihoods evaluate each
 data group's property over all samples in one compiled call instead of one
@@ -46,6 +47,10 @@ their evaluators from the kernel disk cache) — is unchanged.
   _MIX/_FORM fixture sets incl. antisite, exclusions, T-dependence):
   **27 ms → 0.24 ms (~110x)** with likelihoods identical to the stock
   residual and residuals within 7e-12.
+- Activity likelihood: residuals identical to stock on the Cu-Mg activity
+  fixture (with and without fit parameters); the per-point Workspace cost
+  is replaced by one batched launch per dataset, so the speedup scales
+  with points per dataset (~1.2x at 10 points).
 
 ## Fidelity
 
