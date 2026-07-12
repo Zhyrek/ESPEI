@@ -1,29 +1,35 @@
-# [DRAFT — do not submit yet] Accelerated ZPF likelihoods via pycalphad backends
+# [DRAFT — do not submit yet] Accelerated ZPF + thermochemical likelihoods via pycalphad backends
 
 **Target:** `PhasesResearchLab/ESPEI` `master` ← `Zhyrek/espei` `accelerated-backends`
 **Depends on:** the companion pycalphad accelerated-backends PR.
 
 ## Summary
 
-One optional module + two packaging extras. The module owns ALL of the
-ESPEI-specific logic (zpf_data interpretation, driving-force semantics, the
-likelihood); the device/batching machinery it runs on is pycalphad's
-generic `pycalphad.gpu.ensemble.EnsemblePointBatcher` +
-`pycalphad.gpu.point_solver` public surface, so ESPEI binds to stable
-names only. With an accelerated pycalphad
-installed, an ESPEI run opts in with a single call:
+Two optional modules + two packaging extras. The modules own ALL of the
+ESPEI-specific logic (zpf_data interpretation, driving-force semantics,
+thermochemical sample assembly, the likelihoods); the device/batching
+machinery they run on is pycalphad's generic
+`pycalphad.gpu.ensemble.EnsemblePointBatcher` + `pycalphad.gpu.point_solver`
++ `pycalphad.gpu.gpu_calculate` public surface, so ESPEI binds to stable
+names only. With an accelerated pycalphad installed, an ESPEI run opts in
+with one YAML line:
 
-```python
-from espei.error_functions.batched_zpf_error import enable_accelerated_backend
-enable_accelerated_backend('c++')   # or 'gpu'
+```yaml
+mcmc:
+  backend: c++    # or gpu; omit for stock behavior
 ```
 
-which (a) sets the global pycalphad backend, so every equilibrium/calculate
-call in every residual accelerates, and (b) swaps the stock ZPFResidual for
-`BatchedZPFResidual` in the pluggable residual registry, so ZPF likelihoods
-evaluate all tie-line vertex equilibria in a few batched solver launches
-instead of one Workspace solve per vertex. Everything else — input YAML,
-run_espei, dask parallelism — is unchanged.
+(or programmatically: `enable_accelerated_backend('c++')`), which (a) sets
+the global pycalphad backend, so every equilibrium/calculate call in every
+residual accelerates, and (b) swaps the stock `ZPFResidual` and
+`FixedConfigurationPropertyResidual` for their batched subclasses in the
+pluggable residual registry. ZPF likelihoods evaluate all tie-line vertex
+equilibria in a few batched solver launches instead of one Workspace solve
+per vertex; fixed-configuration thermochemical likelihoods evaluate each
+data group's property over all samples in one compiled call instead of one
+NoSolveSolver Workspace per sample. Everything else — input YAML,
+run_espei, dask parallelism (residuals are pickle-safe; workers rebuild
+their evaluators from the kernel disk cache) — is unchanged.
 
 ## Measured (Cu-Mg, all 7 ESPEI-datasets ZPF sets, 238 regions / 476 driving forces)
 
@@ -36,6 +42,10 @@ run_espei, dask parallelism — is unchanged.
   half-batch): **~10 ms per walker per step, flat from 8 to 1024 walkers**
   on CUDA (165–200x over the serial reference) — a 1024-chain ensemble step
   costs ~12 s on a laptop GPU.
+- Fixed-configuration thermochemical likelihood (8 Cu-Mg HM/SM/CPM
+  _MIX/_FORM fixture sets incl. antisite, exclusions, T-dependence):
+  **27 ms → 0.24 ms (~110x)** with likelihoods identical to the stock
+  residual and residuals within 7e-12.
 
 ## Fidelity
 
@@ -62,6 +72,6 @@ noise.
 ## Checklist before un-drafting
 
 - [ ] Companion pycalphad PR merged/released
-- [ ] Decide: YAML input option (e.g. `system.accelerated_backend: c++`)
-      vs the explicit enable call
+- [x] YAML input option: `mcmc.backend: default|c++|gpu` (schema-validated,
+      no default-behavior change when omitted)
 - [ ] CI coverage with the c++ backend
