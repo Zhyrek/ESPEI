@@ -99,6 +99,12 @@ mcmc:
       regex: 'dask|.*\.json$'
       required: True
       nullable: True
+    backend: # pycalphad compute backend for likelihood evaluation
+      # default | c++ (alias cpp) | gpu (alias cuda); omitting the key means
+      # 'default' (no schema default so minimal specs are unchanged)
+      type: string
+      regex: 'default|c\+\+|cpp|gpu|cuda'
+      required: False
     cores:
       type: integer
       min: 1

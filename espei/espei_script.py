@@ -178,6 +178,13 @@ def run_espei(run_settings):
         dbf.to_file(output_settings['output_db'], if_exists='overwrite')
 
     if mcmc_settings is not None:
+        # Optional accelerated pycalphad backend for likelihood evaluation
+        # (see espei.error_functions.batched_zpf_error). 'default' is a no-op.
+        _backend = mcmc_settings.get('backend', 'default')
+        if _backend and _backend != 'default':
+            from espei.error_functions.batched_zpf_error import enable_accelerated_backend
+            enable_accelerated_backend(_backend)
+            _log.info('Accelerated pycalphad backend enabled: %s', _backend)
         tracefile = output_settings['tracefile']
         probfile = output_settings['probfile']
         # Set trace and prob files to None if specified by the user.
