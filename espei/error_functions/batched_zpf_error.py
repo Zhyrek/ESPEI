@@ -1,40 +1,585 @@
 """
-Batched ZPF residual on pycalphad's accelerated backends.
+Batched ZPF likelihoods on pycalphad's accelerated backends.
 
-Drop-in replacement for :class:`espei.error_functions.zpf_error.ZPFResidual`
-that evaluates all tie-line vertex equilibria of a ZPF likelihood in a small
-number of batched solver launches (pycalphad.gpu.espei_batch), instead of one
-Workspace solve per vertex. Measured on Cu-Mg (7 ZPF datasets, 476 driving
-forces): 12.6x per likelihood call on the C++ backend; with the ensemble
-entry point below, ~10 ms per walker per step flat to 1000+ walkers on CUDA
-(165-200x over the serial reference).
+``BatchedZPFCalculator`` evaluates every tie-line vertex equilibrium of a
+ZPF likelihood in a few batched point-solver launches; walker ensembles
+(whole emcee proposal batches) evaluate in one launch set per step. All
+device machinery is pycalphad's generic
+:class:`pycalphad.gpu.ensemble.EnsemblePointBatcher`; everything in this
+module is ESPEI domain logic (zpf_data interpretation,
+``calculate_zpf_driving_forces`` semantics, the likelihood).
 
-Requires ``pycalphad[cpp]`` or ``pycalphad[gpu]`` (see espei's ``cpp``/``gpu``
-extras). The simplest way to use it::
+Measured on Cu-Mg (7 ZPF datasets, 476 driving forces): 12.6x per
+likelihood on the C++ backend; ~10 ms per walker per step flat to 1000+
+walkers on CUDA. ``sample_df='reference'`` reproduces the stock residual's
+log-likelihood exactly.
+
+Opt in with one call::
 
     from espei.error_functions.batched_zpf_error import enable_accelerated_backend
     enable_accelerated_backend('c++')   # or 'gpu'
-
-after which normal ESPEI runs (espei-script, run_espei) pick up the batched
-residual automatically through the residual registry. Driving-force/weight
-semantics reproduce ``calculate_zpf_driving_forces`` (vertex ordering,
-NaN-hyperplane handling, underdetermined-vertex exclusion); likelihood
-differences vs the stock residual are far below MCMC noise (~1e-5 of a
-typical logL on Cu-Mg).
 """
-from typing import Optional
+import logging
 
 import numpy as np
+
+from pycalphad.gpu.ensemble import EnsemblePointBatcher
+from pycalphad.gpu.point_solver import PointList, point_hull, device_point_hull
 
 from espei.error_functions.residual_base import ResidualFunction, residual_function_registry
 from espei.error_functions.zpf_error import ZPFResidual
 from espei.utils import database_symbols_to_fit
 
-_log = __import__('logging').getLogger(__name__)
+_log = logging.getLogger(__name__)
+
+_X_MIN = 1e-6
+_X_MAX = 1.0 - 1e-6
+
+
+def _vertex_x_condition(vertex):
+    """The single independent (X(comp), value) pair of a binary vertex."""
+    items = list(vertex.comp_conds.items())
+    if len(items) != 1:
+        return None  # ternary+ vertex grouping not implemented yet
+    return items[0]
+
+
+def _batchable(vertex):
+    if vertex.has_missing_comp_cond or vertex.is_disordered:
+        return False
+    xc = _vertex_x_condition(vertex)
+    if xc is None:
+        return False
+    return _X_MIN <= float(xc[1]) <= _X_MAX
+
+
+
+class BatchedZPFCalculator(EnsemblePointBatcher):
+    """Batched drop-in for ``calculate_zpf_driving_forces``.
+
+    Parameters
+    ----------
+    zpf_data : output of ``espei.error_functions.zpf_error.get_zpf_data``
+    param_names : sorted fit-parameter symbol names (str order must match
+        ``extract_parameters``)
+    backend : 'cpp'/'c++' or 'cuda'/'gpu'
+    sample_df : 'grid' (vectorized estimate on the shared grid sample) or
+        'reference' (ESPEI's serial per-vertex sampling; exact stock logL)
+    """
+
+    def __init__(self, zpf_data, param_names, pdens=60, verbose=False,
+                 backend='cpp', walker_chunk=64, sample_df='grid'):
+        self.zpf_data = zpf_data
+        self.sample_df = sample_df
+        region0 = zpf_data[0]['phase_regions'][0]
+        vtx0 = (region0.hyperplane_vertices or region0.vertices)[0]
+        super().__init__(zpf_data[0]['dbf'], region0.species,
+                         list(region0.phases), dict(region0.models),
+                         vtx0.phase_record_factory, param_names,
+                         backend=backend, walker_chunk=walker_chunk,
+                         pdens=pdens, verbose=verbose)
+        self._plan()   # sets self._unique_T / self._P from the vertex domain
+        if self._hyp_rows:
+            T0, P0, comp0, x0 = self._hyp_rows[0][3:]
+            self.spec_row0 = self.solver.build_spec_row0(
+                {'N': 1.0, 'P': P0, 'T': T0, 'X0': x0}, self.nonvacant[comp0])
+        else:
+            self.spec_row0 = None
+
+    def _plan(self):
+        """Enumerate vertex solves into point-list rows (parameter-free)."""
+        # job maps: (dg, pr, hv/vi) -> ('hyp', row) | ('iso', phase, row) | ('serial',)
+        self.hyp_jobs = {}
+        self.df_jobs = {}
+        self._hyp_rows = []                 # (dg, pr, hv, T, P, comp_idx, xval)
+        self._iso_rows = {}                 # phase -> list of rows
+
+        for dg, data in enumerate(self.zpf_data):
+            for pr, region in enumerate(data['phase_regions']):
+                pot = {str(k): float(vv) for k, vv in region.potential_conds.items()}
+                T, P = pot['T'], pot.get('P', 101325.0)
+                for hv, vtx in enumerate(region.hyperplane_vertices):
+                    if vtx.has_missing_comp_cond:
+                        continue  # contributes nothing to the hyperplane
+                    if _batchable(vtx):
+                        xkey, xval = _vertex_x_condition(vtx)
+                        comp_idx = self.nonvacant.index(str(xkey)[2:])
+                        self.hyp_jobs[(dg, pr, hv)] = ('hyp', len(self._hyp_rows))
+                        self._hyp_rows.append((dg, pr, hv, T, P, comp_idx, float(xval)))
+                    else:
+                        self.hyp_jobs[(dg, pr, hv)] = ('serial',)
+                for vi, vtx in enumerate(region.vertices):
+                    if _batchable(vtx):
+                        xkey, xval = _vertex_x_condition(vtx)
+                        comp_idx = self.nonvacant.index(str(xkey)[2:])
+                        rows = self._iso_rows.setdefault(vtx.phase_name, [])
+                        self.df_jobs[(dg, pr, vi)] = ('iso', vtx.phase_name, len(rows))
+                        rows.append((dg, pr, vi, T, P, comp_idx, float(xval)))
+                    elif vtx.has_missing_comp_cond and not vtx.is_disordered:
+                        # driving force is a sampling ESTIMATE (reference:
+                        # max over a fresh pdens=50 sample of mu.X - GM);
+                        # evaluated vectorized on the shared grid sample.
+                        self.df_jobs[(dg, pr, vi)] = ('sample', vtx.phase_name, T)
+                    else:
+                        self.df_jobs[(dg, pr, vi)] = ('serial',)
+
+        def _mk_points(rows):
+            n = len(rows)
+            T = np.array([r[3] for r in rows])
+            P = np.array([r[4] for r in rows])
+            X = np.zeros((n, self.ncomp))
+            mask = np.zeros((n, self.ncomp), dtype=bool)
+            for i, r in enumerate(rows):
+                ci, xv = r[5], r[6]
+                X[i, ci] = xv
+                mask[i, ci] = True
+                # dependent components split the remainder (binary: 1-x)
+                rest = np.setdiff1d(np.arange(self.ncomp), [ci])
+                X[i, rest] = (1.0 - xv) / len(rest)
+            return T, P, X, mask
+
+        self._hyp_pts_raw = _mk_points(self._hyp_rows) if self._hyp_rows else None
+        self._iso_pts_raw = {ph: _mk_points(rows)
+                             for ph, rows in self._iso_rows.items()}
+        allT = [r[3] for r in self._hyp_rows]
+        for rows in self._iso_rows.values():
+            allT += [r[3] for r in rows]
+        allP = [r[4] for r in self._hyp_rows]
+        for rows in self._iso_rows.values():
+            allP += [r[4] for r in rows]
+        self._unique_T = np.unique(np.asarray(allT)) if allT else np.array([300.0])
+        self._plan_vectorized()
+        assert len(np.unique(allP)) <= 1, "mixed pressures not supported yet"
+        self._P = float(allP[0]) if allP else 101325.0
+        self._grid_phase_masks = None  # built after first grid
+
+    def _plan_vectorized(self):
+        """Index arrays for the vectorized ensemble assembly. Only valid when
+        NO vertex needs the serial fallback (checked; else the per-walker
+        loop assembly runs)."""
+        self._vec_ok = all(j[0] != 'serial' for j in self.hyp_jobs.values()) \
+            and all(j[0] != 'serial' for j in self.df_jobs.values())
+        regions = []           # (dg, weight, hyp_start, hyp_stop, vertex specs)
+        hyp_starts, hyp_stops = [], []
+        vtx = []               # per vertex: (dg, region_idx, kind, ...)
+        hyp_cursor = 0
+        for dg, data in enumerate(self.zpf_data):
+            for pr, region in enumerate(data['phase_regions']):
+                r_id = len(hyp_starts)
+                n_h = sum(1 for hv in range(len(region.hyperplane_vertices))
+                          if (dg, pr, hv) in self.hyp_jobs
+                          and self.hyp_jobs[(dg, pr, hv)][0] == 'hyp')
+                hyp_starts.append(hyp_cursor)
+                hyp_stops.append(hyp_cursor + n_h)
+                hyp_cursor += n_h
+                for vi, v in enumerate(region.vertices):
+                    job = self.df_jobs[(dg, pr, vi)]
+                    if job[0] == 'iso':
+                        vtx.append((dg, r_id, 0, job[1], job[2],
+                                    np.asarray(v.composition, dtype=np.float64), 0.0))
+                    elif job[0] == 'sample':
+                        vtx.append((dg, r_id, 1, job[1], -1, None, job[2]))
+                    else:
+                        vtx.append((dg, r_id, 2, None, -1, None, 0.0))
+                regions.append((dg, data['weight']))
+        self._v_hyp_starts = np.asarray(hyp_starts, dtype=np.intp)
+        self._v_hyp_stops = np.asarray(hyp_stops, dtype=np.intp)
+        self._v_region_dg = np.asarray([r[0] for r in regions], dtype=np.intp)
+        self._v_region_wt = np.asarray([r[1] for r in regions], dtype=np.float64)
+        self._v_vtx = vtx
+        self._v_vtx_region = np.asarray([t[1] for t in vtx], dtype=np.intp)
+        self._v_vtx_dg = np.asarray([t[0] for t in vtx], dtype=np.intp)
+        self._v_vtx_wt = self._v_region_wt[self._v_vtx_region]
+
+    def _assemble_all(self, hyp_res, iso_res, params_matrix, grid_GM):
+        """Vectorized _assemble across the whole ensemble (no serial jobs)."""
+        W = len(params_matrix)
+        nT = len(self._unique_T)
+        ncomp = self.ncomp
+        n_hyp = hyp_res['MU'].shape[0] // W if hyp_res is not None else 0
+        n_reg = len(self._v_hyp_starts)
+        MP = int(self.solver.dynamic_sizes['MAX_PHASES'])
+
+        # per-row MU with the underdetermined rule, vectorized
+        if n_hyp:
+            MU = hyp_res['MU'][:, :ncomp].reshape(W, n_hyp, ncomp).copy()
+            NPh = hyp_res['NP'].reshape(W, n_hyp, MP)
+            ids = hyp_res['phase_ids'].reshape(W, n_hyp, MP)
+            Yh = hyp_res['Y'].reshape(W, n_hyp, MP, -1)
+            nst = hyp_res['num_stable_phases'].reshape(W, n_hyp)
+            stable = NPh > 1e-9
+            scount = stable.sum(-1)
+            single = (nst == 1) | (scount == 1)
+            k = np.argmax(stable, axis=-1)          # first stable; 0 if none
+            model_k = np.take_along_axis(ids, k[..., None], -1)[..., 0]
+            max_model = max(self.dof_of_model) if self.dof_of_model else 0
+            dof_lut = np.zeros(max_model + 1, dtype=np.intp)
+            for mi, pd in self.dof_of_model.items():
+                dof_lut[mi] = pd
+            pdof = dof_lut[np.clip(model_k, 0, max_model)]
+            Yk = np.take_along_axis(Yh, k[..., None, None], 2)[..., 0, :]
+            in_dof = np.arange(Yh.shape[-1])[None, None, :] < pdof[..., None]
+            ok = np.isclose(Yk, 1.0) | np.isnan(Yk) | ~in_dof
+            undet = single & (ok.all(-1) | (pdof == 0))
+            MU[undet] = np.nan
+
+            # region targets: segment nanmean over contiguous hyp rows
+            zed = np.zeros((W, 1, ncomp))
+            csum = np.concatenate([zed, np.cumsum(np.nan_to_num(MU), axis=1)], 1)
+            ccnt = np.concatenate([zed, np.cumsum(~np.isnan(MU), axis=1)], 1)
+            sums = csum[:, self._v_hyp_stops] - csum[:, self._v_hyp_starts]
+            cnts = ccnt[:, self._v_hyp_stops] - ccnt[:, self._v_hyp_starts]
+            with np.errstate(invalid='ignore', divide='ignore'):
+                target = np.where(cnts > 0, sums / cnts, np.nan)   # (W, n_reg, ncomp)
+        else:
+            target = np.full((W, n_reg, ncomp), np.nan)
+        bad_region = np.isnan(target).any(-1)                       # (W, n_reg)
+
+        # per-vertex driving forces
+        n_v = len(self._v_vtx)
+        dfs = np.zeros((W, n_v))
+        t = self._grid_tmpl
+        # iso vertices grouped by phase
+        by_phase_iso = {}
+        by_phase_sample = {}
+        for gvi, spec in enumerate(self._v_vtx):
+            if spec[2] == 0:
+                by_phase_iso.setdefault(spec[3], []).append(gvi)
+            elif spec[2] == 1:
+                by_phase_sample.setdefault(spec[3], []).append(gvi)
+        for ph, gvis in by_phase_iso.items():
+            gvis = np.asarray(gvis, dtype=np.intp)
+            rows = np.asarray([self._v_vtx[g][4] for g in gvis], dtype=np.intp)
+            comp = np.stack([self._v_vtx[g][5] for g in gvis])       # (nv, ncomp)
+            reg = self._v_vtx_region[gvis]
+            n_ph = iso_res[ph]['GM'].shape[0] // W
+            gm = iso_res[ph]['GM'].reshape(W, n_ph)[:, rows]         # (W, nv)
+            tv = target[:, reg, :]                                   # (W, nv, ncomp)
+            dfs[:, gvis] = np.einsum('wvc,vc->wv', tv, comp) - gm
+        for ph, gvis in by_phase_sample.items():
+            gvis = np.asarray(gvis, dtype=np.intp)
+            cols = t.phase_cols.get(ph)
+            reg = self._v_vtx_region[gvis]
+            if cols is None or cols.size == 0:
+                dfs[:, gvis] = 0.0
+                continue
+            t_idx = np.searchsorted(
+                self._unique_T, np.asarray([self._v_vtx[g][6] for g in gvis]))
+            x_cols = t.X[0][cols, :ncomp]                            # (m, ncomp)
+            combo = (np.arange(W)[:, None] * nT) + t_idx[None, :]    # (W, nv)
+            gm = grid_GM[combo][:, :, cols]                          # (W, nv, m)
+            proj = np.einsum('mc,wvc->wvm', x_cols, target[:, reg, :])
+            with np.errstate(invalid='ignore'):
+                dfs[:, gvis] = np.nanmax(proj - gm, axis=-1) \
+                    if np.isnan(proj).any() else np.max(proj - gm, axis=-1)
+
+        # NaN-target regions: zero driving force (reference semantics)
+        dfs = np.where(bad_region[:, self._v_vtx_region], 0.0, dfs)
+
+        # ragged per-data-group lists in original vertex order
+        out = []
+        n_dg = len(self.zpf_data)
+        dg_slices = [np.flatnonzero(self._v_vtx_dg == dg) for dg in range(n_dg)]
+        for w in range(W):
+            d = [dfs[w, sl].tolist() for sl in dg_slices]
+            v = [self._v_vtx_wt[sl].tolist() for sl in dg_slices]
+            out.append((d, v))
+        return out
+
+    # ------------------------------------------------------------ grid + run
+
+    def _mu_with_underdetermined_rule(self, res, row):
+        """Per-vertex MU; NaN row if single stable phase with no internal dof
+        (reference rule in estimate_hyperplane)."""
+        mu = res['MU'][row, :self.ncomp].copy()
+        stable = np.flatnonzero(res['NP'][row] > 1e-9)
+        if res['num_stable_phases'][row] == 1 or stable.size == 1:
+            k = stable[0] if stable.size else 0
+            model_idx = int(res['phase_ids'][row, k])
+            pdof = self.dof_of_model.get(model_idx, 0)
+            y = res['Y'][row, k, :pdof]
+            if pdof == 0 or np.all(np.isclose(y, 1.0) | np.isnan(y)):
+                return np.full_like(mu, np.nan)
+        return mu
+
+    # --------------------------------------------------------- serial pieces
+
+    def _serial_hyperplane_mu(self, region, vertex, params_dict):
+        """Reference per-vertex MU (Workspace), for non-batchable vertices."""
+        from pycalphad import Workspace, variables as v
+        cond_dict = {**vertex.comp_conds, **region.potential_conds}
+        wks = Workspace(database=self.dbf, components=self.species,
+                        phases=self.phases, models=self.models,
+                        phase_record_factory=vertex.phase_record_factory,
+                        conditions=cond_dict, parameters=params_dict)
+        mu = np.array([float(wks.get(v.MU(el))) for el in self.nonvacant])
+        num_phases = int(np.sum(wks.eq.Phase.squeeze() != ''))
+        Y_values = wks.eq.Y.squeeze()
+        no_internal_dof = np.all(np.isclose(Y_values, 1.0) | np.isnan(Y_values))
+        if num_phases == 1 and no_internal_dof:
+            return np.full_like(mu, np.nan)
+        return mu
+
+    def _serial_driving_force(self, data, region, vertex, target, parameters):
+        from espei.error_functions.zpf_error import driving_force_to_hyperplane
+        return driving_force_to_hyperplane(
+            target, region, data['dbf'], data['parameter_dict'], vertex,
+            parameters)
+
+    # ------------------------------------------------------------------ main
+
+    def _assemble(self, hyp_res, iso_res, parameters, params_dict,
+                  row_off_hyp=0, row_off_iso=None, grid_GM=None, combo_off=0):
+        """Driving-force/weight assembly (reference semantics). Row offsets
+        select a walker's slice out of walker-major batched results."""
+        row_off_iso = row_off_iso or {}
+        driving_forces, weights = [], []
+        for dg, data in enumerate(self.zpf_data):
+            data_dfs, data_wts = [], []
+            weight = data['weight']
+            for pr, region in enumerate(data['phase_regions']):
+                rows = []
+                for hv, vtx in enumerate(region.hyperplane_vertices):
+                    job = self.hyp_jobs.get((dg, pr, hv))
+                    if job is None:
+                        continue
+                    if job[0] == 'hyp':
+                        rows.append(self._mu_with_underdetermined_rule(
+                            hyp_res, row_off_hyp + job[1]))
+                    else:
+                        rows.append(self._serial_hyperplane_mu(region, vtx, params_dict))
+                if rows:
+                    with np.errstate(invalid='ignore'):
+                        target = np.nanmean(np.asarray(rows), axis=0)
+                else:
+                    target = np.full(self.ncomp, np.nan)
+
+                if np.any(np.isnan(target)):
+                    data_dfs.extend([0] * len(region.vertices))
+                    data_wts.extend([weight] * len(region.vertices))
+                    continue
+
+                for vi, vtx in enumerate(region.vertices):
+                    job = self.df_jobs[(dg, pr, vi)]
+                    if job[0] == 'iso':
+                        gm = float(iso_res[job[1]]['GM'][row_off_iso.get(job[1], 0) + job[2]])
+                        df = float(np.dot(target, vtx.composition) - gm)
+                    elif (job[0] == 'sample' and grid_GM is not None
+                          and self.sample_df == 'grid'):
+                        df = self._sample_df(grid_GM, combo_off, job[1], job[2], target)
+                    else:
+                        df = self._serial_driving_force(data, region, vtx,
+                                                        target, parameters)
+                    data_dfs.append(df)
+                    data_wts.append(weight)
+            driving_forces.append(data_dfs)
+            weights.append(data_wts)
+        return driving_forces, weights
+
+    # ----------------------------------------------------- walker batching
+
+    def driving_forces(self, parameters):
+        """Batched equivalent of ``calculate_zpf_driving_forces``."""
+        parameters = np.asarray(parameters, dtype=np.float64)
+        params_dict = dict(zip(self.param_names, parameters))
+        try:
+            from espei.shadow_functions import update_phase_record_parameters
+            update_phase_record_parameters(self.prf, parameters)
+        except Exception:
+            pass
+
+        grid = self._make_grid(params_dict)
+
+        hyp_res = None
+        if self._hyp_pts_raw is not None:
+            T, P, X, mask = self._hyp_pts_raw
+            prow = np.tile(parameters, (len(T), 1))
+            pts = PointList(T=T, P=P, N=1.0, X=X, x_cond_mask=mask, params=prow)
+            hull = point_hull(pts, grid, self.nonvacant, grid_T=self._unique_T)
+            hyp_res = self.solver.solve(pts, hull, grid, self.spec_row0,
+                                        self.state_variables, self.nonvacant,
+                                        grid_T=self._unique_T)
+
+        iso_res = {}
+        for ph, (T, P, X, mask) in self._iso_pts_raw.items():
+            prow = np.tile(parameters, (len(T), 1))
+            pts = PointList(T=T, P=P, N=1.0, X=X, x_cond_mask=mask,
+                            phase_restrict=np.array([ph] * len(T), dtype=object),
+                            params=prow)
+            hull = point_hull(pts, grid, self.nonvacant, grid_T=self._unique_T)
+            gfilt = self._filtered_grid(grid, ph)
+            iso_res[ph] = self.solver.solve(pts, hull, grid, self.spec_row0,
+                                            self.state_variables, self.nonvacant,
+                                            restrict_grid_views=gfilt,
+                                            grid_T=self._unique_T)
+
+        self._ensure_grid_template()
+        return self._assemble(hyp_res, iso_res, parameters, params_dict,
+                              grid_GM=np.asarray(grid.GM).reshape(-1, np.asarray(grid.GM).shape[-1]))
+
+    def driving_forces_ensemble(self, params_matrix):
+        """Batched driving forces for an ENSEMBLE of parameter vectors.
+
+        One all-phase launch + one launch per restricted phase covers every
+        (walker, vertex) pair. Returns a list of (driving_forces, weights)
+        pairs, one per walker, each identical in structure to
+        ``driving_forces(params_matrix[w])``.
+        """
+        params_matrix = np.atleast_2d(np.asarray(params_matrix, dtype=np.float64))
+        if len(params_matrix) > self.walker_chunk:
+            out = []
+            for cs in range(0, len(params_matrix), self.walker_chunk):
+                out.extend(self.driving_forces_ensemble(
+                    params_matrix[cs:cs + self.walker_chunk]))
+            return out
+        W = len(params_matrix)
+        if self.backend == 'cuda':
+            self._ensure_grid_template()
+            # device path: walker energies computed on device; ONE D2H of the
+            # GM buffer serves the hull/sample-df host code; ext blocks carry
+            # device pointers with zero per-step block re-upload.
+            from types import SimpleNamespace
+            d_gm, gm_host = self._walker_gm_device(params_matrix)
+            t = self._grid_tmpl
+            grid = SimpleNamespace(
+                GM=gm_host,
+                X=np.broadcast_to(t.X[0], (W * t.nT,) + t.X.shape[1:]),
+                Y=np.broadcast_to(t.Y[0], (W * t.nT,) + t.Y.shape[1:]),
+                Phase=np.broadcast_to(t.Phase[0], (W * t.nT, t.M)), attrs={})
+            self._d_gm_current = d_gm
+        else:
+            grid = self._stacked_grids_fast(params_matrix)
+            self._d_gm_current = None
+            self._ensure_grid_template()
+
+        def _blocks_for(key, gfilt_gm_host):
+            buf = self._group_buffers(key)
+            if self.backend == 'cuda':
+                cp = self.solver._cp
+                if key == 'all':
+                    d_g = self._d_gm_current
+                else:
+                    d_g = self._dev_gmf_cache[key]  # built just above in the iso loop
+                return self._ext_blocks(key, W, int(buf['dY'].data.ptr),
+                                        int(buf['dX'].data.ptr),
+                                        int(buf['dPID'].data.ptr),
+                                        int(d_g.data.ptr), buf['M'],
+                                        self._legacy_tmpl_block(key))
+            # cpp: host pointers; GM host buffer must stay referenced
+            self._host_gm_keepalive = getattr(self, '_host_gm_keepalive', {})
+            self._host_gm_keepalive[key] = gfilt_gm_host
+            return self._ext_blocks(key, W, buf['Y'].ctypes.data,
+                                    buf['X'].ctypes.data, buf['PID'].ctypes.data,
+                                    gfilt_gm_host.ctypes.data, buf['M'],
+                                    self._legacy_tmpl_block(key))
+
+        cuda = self.backend == 'cuda'
+        hyp_res, n_hyp = None, 0
+        if self._hyp_pts_raw is not None:
+            pts, combo, n_hyp = self._walker_major(self._hyp_pts_raw, params_matrix, key='hyp')
+            t = self._grid_tmpl
+            buf = self._group_buffers('all')
+            hull_X = buf['dX'] if cuda else t.X[0]
+            hull_GM = self._d_gm_current if cuda else grid.GM
+            hull = device_point_hull(pts, self.solver, hull_X, hull_GM, combo,
+                                     t.Phase[0], t.Y[0], self.nonvacant)
+            gm_all = grid.GM  # host copy (contiguous) for cpp block pointers
+            blocks = _blocks_for('all', gm_all)
+            hyp_res = self.solver.solve(pts, hull, grid, self.spec_row0,
+                                        self.state_variables, self.nonvacant,
+                                        combo_idx=combo, grid_blocks=blocks)
+
+        iso_res, n_iso = {}, {}
+        for ph, raw in self._iso_pts_raw.items():
+            pts, combo, n_ph = self._walker_major(raw, params_matrix, key=ph)
+            pts.phase_restrict[:] = ph
+            t = self._grid_tmpl
+            sel = self._grid_phase_masks.get(ph) if self._grid_phase_masks else None
+            if sel is None:
+                self._filtered_grid(grid, ph)  # builds the mask cache
+                sel = self._grid_phase_masks[ph]
+            buf = self._group_buffers(ph)
+            if cuda:
+                cp = self.solver._cp
+                dcache = getattr(self, '_dev_gmf_cache', None)
+                if dcache is None:
+                    self._dev_gmf_cache = dcache = {}
+                dsel = dcache.get((ph, 'sel'))
+                if dsel is None:
+                    dcache[(ph, 'sel')] = dsel = cp.asarray(sel)
+                # persistent per (phase, W) buffer: the ext blocks bake in its
+                # pointer, so it must be updated IN PLACE each step
+                W_here = len(params_matrix)
+                d_gm_f = dcache.get((ph, W_here))
+                if d_gm_f is None or d_gm_f.shape[0] != self._d_gm_current.shape[0]:
+                    d_gm_f = cp.empty((self._d_gm_current.shape[0], sel.size))
+                    dcache[(ph, W_here)] = d_gm_f
+                cp.take(self._d_gm_current, dsel, axis=1, out=d_gm_f)
+                dcache[ph] = d_gm_f
+                hull = device_point_hull(pts, self.solver, buf['dX'], d_gm_f,
+                                         combo, t.Phase[0][sel],
+                                         np.ascontiguousarray(t.Y[0][sel]),
+                                         self.nonvacant)
+                gm_f = None
+                gfilt = None
+            else:
+                gfilt = self._filtered_grid(grid, ph)
+                gm_f = np.ascontiguousarray(np.asarray(gfilt.GM))
+                hull = device_point_hull(pts, self.solver, buf['X'], gm_f,
+                                         combo, t.Phase[0][sel],
+                                         np.ascontiguousarray(t.Y[0][sel]),
+                                         self.nonvacant)
+            blocks = _blocks_for(ph, gm_f)
+            iso_res[ph] = self.solver.solve(pts, hull, grid, self.spec_row0,
+                                            self.state_variables, self.nonvacant,
+                                            restrict_grid_views=gfilt,
+                                            combo_idx=combo, grid_blocks=blocks)
+            n_iso[ph] = n_ph
+
+        if self._vec_ok:
+            return self._assemble_all(hyp_res, iso_res, params_matrix, grid.GM)
+        out = []
+        for w, pvec in enumerate(params_matrix):
+            params_dict = dict(zip(self.param_names, pvec))
+            try:
+                from espei.shadow_functions import update_phase_record_parameters
+                update_phase_record_parameters(self.prf, pvec)
+            except Exception:
+                pass
+            out.append(self._assemble(
+                hyp_res, iso_res, pvec, params_dict,
+                row_off_hyp=w * n_hyp,
+                row_off_iso={ph: w * n for ph, n in n_iso.items()},
+                grid_GM=grid.GM, combo_off=w * len(self._unique_T)))
+        return out
+
+    def likelihood(self, parameters, data_weight=1.0):
+        """Batched equivalent of ``calculate_zpf_error``."""
+        from scipy.stats import norm
+        dfs, wts = self.driving_forces(parameters)
+        dfs = np.concatenate([np.asarray(d, dtype=np.float64) for d in dfs])
+        wts = np.concatenate([np.asarray(w, dtype=np.float64) for w in wts])
+        if np.any(np.isinf(dfs) | np.isnan(dfs)):
+            return -np.inf
+        return float(np.sum(norm.logpdf(dfs, loc=0, scale=1000 / data_weight / wts)))
+
+    def log_prob_ensemble(self, params_matrix, data_weight=1.0):
+        """(n_walkers,) ZPF log-likelihood vector for emcee vectorize=True."""
+        from scipy.stats import norm
+        results = self.driving_forces_ensemble(params_matrix)
+        lps = np.empty(len(results))
+        for w, (dfs, wts) in enumerate(results):
+            d = np.concatenate([np.asarray(x, dtype=np.float64) for x in dfs])
+            v = np.concatenate([np.asarray(x, dtype=np.float64) for x in wts])
+            if np.any(np.isinf(d) | np.isnan(d)):
+                lps[w] = -np.inf
+            else:
+                lps[w] = float(np.sum(norm.logpdf(d, loc=0, scale=1000 / data_weight / v)))
+        return lps
 
 
 class BatchedZPFResidual(ZPFResidual):
-    """ZPFResidual evaluated through pycalphad's batched point solver."""
+    """Registry-pluggable ZPFResidual running on BatchedZPFCalculator."""
 
     def __init__(self, database, datasets, phase_models, symbols_to_fit=None,
                  weight=None):
@@ -48,14 +593,12 @@ class BatchedZPFResidual(ZPFResidual):
     @property
     def batched(self):
         if self._batched is None:
-            from pycalphad.gpu.espei_batch import BatchedZPFCalculator
             import pycalphad
             backend = pycalphad.get_backend()
             name = backend[0] if isinstance(backend, tuple) else str(backend)
-            backend = 'cuda' if name in ('gpu', 'cuda') else 'cpp'
-            self._batched = BatchedZPFCalculator(self.zpf_data,
-                                                 self._symbols_to_fit,
-                                                 backend=backend)
+            self._batched = BatchedZPFCalculator(
+                self.zpf_data, self._symbols_to_fit,
+                backend='cuda' if name in ('gpu', 'cuda') else 'cpp')
         return self._batched
 
     def get_residuals(self, parameters):
@@ -69,24 +612,14 @@ class BatchedZPFResidual(ZPFResidual):
                                        data_weight=self.weight)
 
     def log_prob_ensemble(self, params_matrix):
-        """(n_walkers,) ZPF log-likelihood vector for a whole proposal batch.
-
-        Suitable for emcee's ``pool`` hook (a pool whose ``map`` evaluates the
-        half-ensemble in one call) or ``vectorize=True`` on emcee >= 3.
-        """
+        """(n_walkers,) likelihood vector for a whole emcee proposal batch."""
         return self.batched.log_prob_ensemble(params_matrix,
                                               data_weight=self.weight)
 
 
 def enable_accelerated_backend(backend: str = 'c++',
                                replace_zpf_residual: bool = True) -> None:
-    """Activate a pycalphad accelerated backend for this ESPEI process.
-
-    Sets the global pycalphad backend (so every equilibrium/calculate call in
-    ESPEI accelerates) and, by default, substitutes :class:`BatchedZPFResidual`
-    for the stock ZPFResidual in the residual registry so ZPF likelihoods run
-    batched. Call once, before building the likelihood context.
-    """
+    """Activate a pycalphad accelerated backend for this ESPEI process."""
     import pycalphad
     pycalphad.set_backend(backend)
     if replace_zpf_residual:

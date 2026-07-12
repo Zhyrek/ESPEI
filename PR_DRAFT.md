@@ -5,7 +5,12 @@
 
 ## Summary
 
-One optional module + two packaging extras. With an accelerated pycalphad
+One optional module + two packaging extras. The module owns ALL of the
+ESPEI-specific logic (zpf_data interpretation, driving-force semantics, the
+likelihood); the device/batching machinery it runs on is pycalphad's
+generic `pycalphad.gpu.ensemble.EnsemblePointBatcher` +
+`pycalphad.gpu.point_solver` public surface, so ESPEI binds to stable
+names only. With an accelerated pycalphad
 installed, an ESPEI run opts in with a single call:
 
 ```python
