@@ -62,6 +62,17 @@ mpi = [
     "mpi4py",
     "dask-mpi>=2",
 ]
+# Accelerated pycalphad backends for likelihood evaluation (see
+# espei/error_functions/batched_zpf_error.py). 'cpp' needs a C++17 compiler
+# on PATH at runtime; 'gpu' additionally needs an NVIDIA driver and nvcc —
+# details in pycalphad's BACKENDS.md. Requires a pycalphad release that
+# includes the accelerated backends.
+cpp = [
+    "pycalphad[cpp]",
+]
+gpu = [
+    "pycalphad[gpu]",
+]
 
 [project.scripts]
 espei = "espei.espei_script:main"
