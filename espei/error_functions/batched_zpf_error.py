@@ -47,21 +47,22 @@ _X_MIN = 1e-6
 _X_MAX = 1.0 - 1e-6
 
 
-def _vertex_x_condition(vertex):
-    """The single independent (X(comp), value) pair of a binary vertex."""
-    items = list(vertex.comp_conds.items())
-    if len(items) != 1:
-        return None  # ternary+ vertex grouping not implemented yet
-    return items[0]
+def _vertex_x_conditions(vertex):
+    """All independent (X(comp), value) pairs of a vertex, sorted by name."""
+    items = sorted(vertex.comp_conds.items(), key=lambda kv: str(kv[0]))
+    return items or None
 
 
 def _batchable(vertex):
     if vertex.has_missing_comp_cond or vertex.is_disordered:
         return False
-    xc = _vertex_x_condition(vertex)
-    if xc is None:
+    items = _vertex_x_conditions(vertex)
+    if not items:
         return False
-    return _X_MIN <= float(xc[1]) <= _X_MAX
+    vals = [float(x) for _, x in items]
+    # every prescribed composition AND the dependent remainder in bounds
+    return (all(_X_MIN <= x <= _X_MAX for x in vals)
+            and _X_MIN <= 1.0 - sum(vals) <= _X_MAX)
 
 
 
@@ -96,43 +97,63 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                          backend=backend, walker_chunk=walker_chunk,
                          pdens=pdens, verbose=verbose)
         self._plan()   # sets self._unique_T / self._P from the vertex domain
-        if self._hyp_rows:
-            T0, P0, comp0, x0 = self._hyp_rows[0][3:]
-            self.spec_row0 = self.solver.build_spec_row0(
-                {'N': 1.0, 'P': P0, 'T': T0, 'X0': x0}, self.nonvacant[comp0])
-        else:
-            self.spec_row0 = None
+        # one spec template per prescribed-X count (build_spec_rows requires a
+        # count-uniform batch; binary vertices have 1, ternary 2, ...)
+        self.spec_row0 = {}
+        for nc, rows in self._hyp_groups.items():
+            self.spec_row0[nc] = self._spec_row_for(rows[0])
+        for (_ph, nc), rows in self._iso_groups.items():
+            if nc not in self.spec_row0:
+                self.spec_row0[nc] = self._spec_row_for(rows[0])
+
+    def _spec_row_for(self, row):
+        T, P, xconds = row[3], row[4], row[5]
+        xdict = {self.nonvacant[ci]: xv for ci, xv in xconds}
+        return self.solver.build_spec_row0({'N': 1.0, 'P': P, 'T': T},
+                                           x_conditions=xdict)
 
     def _plan(self):
         """Enumerate vertex solves into point-list rows (parameter-free)."""
-        # job maps: (dg, pr, hv/vi) -> ('hyp', row) | ('iso', phase, row) | ('serial',)
+        # job maps: (dg, pr, hv/vi) -> ('hyp', nc, row) | ('iso', phase, nc, row) | ('serial',)
+        # rows are grouped by prescribed-X count nc (build_spec_rows requires
+        # count-uniform batches; binary vertices nc=1, ternary nc=2, ...)
         self.hyp_jobs = {}
         self.df_jobs = {}
-        self._hyp_rows = []                 # (dg, pr, hv, T, P, comp_idx, xval)
-        self._iso_rows = {}                 # phase -> list of rows
+        self._hyp_groups = {}               # nc -> [(dg, pr, hv, T, P, xconds)]
+        self._iso_groups = {}               # (phase, nc) -> rows
 
+        def _xconds(vtx):
+            return tuple(sorted(
+                (self.nonvacant.index(str(k)[2:]), float(val))
+                for k, val in _vertex_x_conditions(vtx)))
+
+        _batch_species = {str(sp) for sp in self.species}
         for dg, data in enumerate(self.zpf_data):
             for pr, region in enumerate(data['phase_regions']):
                 pot = {str(k): float(vv) for k, vv in region.potential_conds.items()}
                 T, P = pot['T'], pot.get('P', 101325.0)
+                # subsystem datasets (fewer components than the batcher's
+                # system) solve in THEIR OWN system on the reference path;
+                # batching them here would smear the dependent remainder over
+                # components the data excludes.
+                same_system = {str(sp) for sp in region.species} == _batch_species
                 for hv, vtx in enumerate(region.hyperplane_vertices):
                     if vtx.has_missing_comp_cond:
                         continue  # contributes nothing to the hyperplane
-                    if _batchable(vtx):
-                        xkey, xval = _vertex_x_condition(vtx)
-                        comp_idx = self.nonvacant.index(str(xkey)[2:])
-                        self.hyp_jobs[(dg, pr, hv)] = ('hyp', len(self._hyp_rows))
-                        self._hyp_rows.append((dg, pr, hv, T, P, comp_idx, float(xval)))
+                    if same_system and _batchable(vtx):
+                        xc = _xconds(vtx)
+                        rows = self._hyp_groups.setdefault(len(xc), [])
+                        self.hyp_jobs[(dg, pr, hv)] = ('hyp', len(xc), len(rows))
+                        rows.append((dg, pr, hv, T, P, xc))
                     else:
                         self.hyp_jobs[(dg, pr, hv)] = ('serial',)
                 for vi, vtx in enumerate(region.vertices):
-                    if _batchable(vtx):
-                        xkey, xval = _vertex_x_condition(vtx)
-                        comp_idx = self.nonvacant.index(str(xkey)[2:])
-                        rows = self._iso_rows.setdefault(vtx.phase_name, [])
-                        self.df_jobs[(dg, pr, vi)] = ('iso', vtx.phase_name, len(rows))
-                        rows.append((dg, pr, vi, T, P, comp_idx, float(xval)))
-                    elif vtx.has_missing_comp_cond and not vtx.is_disordered:
+                    if same_system and _batchable(vtx):
+                        xc = _xconds(vtx)
+                        rows = self._iso_groups.setdefault((vtx.phase_name, len(xc)), [])
+                        self.df_jobs[(dg, pr, vi)] = ('iso', vtx.phase_name, len(xc), len(rows))
+                        rows.append((dg, pr, vi, T, P, xc))
+                    elif same_system and vtx.has_missing_comp_cond and not vtx.is_disordered:
                         # driving force is a sampling ESTIMATE (reference:
                         # max over a fresh pdens=50 sample of mu.X - GM);
                         # evaluated vectorized on the shared grid sample.
@@ -147,22 +168,27 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
             X = np.zeros((n, self.ncomp))
             mask = np.zeros((n, self.ncomp), dtype=bool)
             for i, r in enumerate(rows):
-                ci, xv = r[5], r[6]
-                X[i, ci] = xv
-                mask[i, ci] = True
+                s = 0.0
+                for ci, xv in r[5]:
+                    X[i, ci] = xv
+                    mask[i, ci] = True
+                    s += xv
                 # dependent components split the remainder (binary: 1-x)
-                rest = np.setdiff1d(np.arange(self.ncomp), [ci])
-                X[i, rest] = (1.0 - xv) / len(rest)
+                rest = np.flatnonzero(~mask[i])
+                X[i, rest] = (1.0 - s) / len(rest)
             return T, P, X, mask
 
-        self._hyp_pts_raw = _mk_points(self._hyp_rows) if self._hyp_rows else None
-        self._iso_pts_raw = {ph: _mk_points(rows)
-                             for ph, rows in self._iso_rows.items()}
-        allT = [r[3] for r in self._hyp_rows]
-        for rows in self._iso_rows.values():
+        self._hyp_pts_raw = {nc: _mk_points(rows)
+                             for nc, rows in self._hyp_groups.items()}
+        self._iso_pts_raw = {key: _mk_points(rows)
+                             for key, rows in self._iso_groups.items()}
+        self._nc_set = set(self._hyp_groups) | {nc for _, nc in self._iso_groups}
+        allT, allP = [], []
+        for rows in self._hyp_groups.values():
             allT += [r[3] for r in rows]
-        allP = [r[4] for r in self._hyp_rows]
-        for rows in self._iso_rows.values():
+            allP += [r[4] for r in rows]
+        for rows in self._iso_groups.values():
+            allT += [r[3] for r in rows]
             allP += [r[4] for r in rows]
         self._unique_T = np.unique(np.asarray(allT)) if allT else np.array([300.0])
         self._plan_vectorized()
@@ -175,7 +201,8 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
         NO vertex needs the serial fallback (checked; else the per-walker
         loop assembly runs)."""
         self._vec_ok = all(j[0] != 'serial' for j in self.hyp_jobs.values()) \
-            and all(j[0] != 'serial' for j in self.df_jobs.values())
+            and all(j[0] != 'serial' for j in self.df_jobs.values()) \
+            and len(self._nc_set) <= 1
         regions = []           # (dg, weight, hyp_start, hyp_stop, vertex specs)
         hyp_starts, hyp_stops = [], []
         vtx = []               # per vertex: (dg, region_idx, kind, ...)
@@ -192,7 +219,7 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                 for vi, v in enumerate(region.vertices):
                     job = self.df_jobs[(dg, pr, vi)]
                     if job[0] == 'iso':
-                        vtx.append((dg, r_id, 0, job[1], job[2],
+                        vtx.append((dg, r_id, 0, job[1], job[3],
                                     np.asarray(v.composition, dtype=np.float64), 0.0))
                     elif job[0] == 'sample':
                         vtx.append((dg, r_id, 1, job[1], -1, None, job[2]))
@@ -227,6 +254,9 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
             stable = NPh > 1e-9
             scount = stable.sum(-1)
             single = (nst == 1) | (scount == 1)
+            if 'converged' in hyp_res:
+                conv = hyp_res['converged'].reshape(W, n_hyp)
+                MU[~conv] = np.nan
             k = np.argmax(stable, axis=-1)          # first stable; 0 if none
             model_k = np.take_along_axis(ids, k[..., None], -1)[..., 0]
             max_model = max(self.dof_of_model) if self.dof_of_model else 0
@@ -271,6 +301,9 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
             reg = self._v_vtx_region[gvis]
             n_ph = iso_res[ph]['GM'].shape[0] // W
             gm = iso_res[ph]['GM'].reshape(W, n_ph)[:, rows]         # (W, nv)
+            if 'converged' in iso_res[ph]:
+                conv = iso_res[ph]['converged'].reshape(W, n_ph)[:, rows]
+                gm = np.where(conv, gm, np.nan)
             tv = target[:, reg, :]                                   # (W, nv, ncomp)
             dfs[:, gvis] = np.einsum('wvc,vc->wv', tv, comp) - gm
         for ph, gvis in by_phase_sample.items():
@@ -307,7 +340,10 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
 
     def _mu_with_underdetermined_rule(self, res, row):
         """Per-vertex MU; NaN row if single stable phase with no internal dof
-        (reference rule in estimate_hyperplane)."""
+        (reference rule in estimate_hyperplane) or the solve failed (the
+        reference Workspace yields NaN MU for failed equilibria)."""
+        if 'converged' in res and not bool(res['converged'][row]):
+            return np.full(self.ncomp, np.nan)
         mu = res['MU'][row, :self.ncomp].copy()
         stable = np.flatnonzero(res['NP'][row] > 1e-9)
         if res['num_stable_phases'][row] == 1 or stable.size == 1:
@@ -325,11 +361,17 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
         """Reference per-vertex MU (Workspace), for non-batchable vertices."""
         from pycalphad import Workspace, variables as v
         cond_dict = {**vertex.comp_conds, **region.potential_conds}
-        wks = Workspace(database=self.dbf, components=self.species,
-                        phases=self.phases, models=self.models,
+        wks = Workspace(database=self.dbf, components=region.species,
+                        phases=list(region.phases), models=dict(region.models),
                         phase_record_factory=vertex.phase_record_factory,
                         conditions=cond_dict, parameters=params_dict)
-        mu = np.array([float(wks.get(v.MU(el))) for el in self.nonvacant])
+        # MU in the REGION's component space: subsystem regions are entirely
+        # serial, so their hyperplane target and vertex compositions (and
+        # driving_force_to_hyperplane) all live in region space; same-system
+        # regions give exactly self.nonvacant.
+        region_els = sorted({el.upper() for sp in region.species
+                             for el in sp.constituents} - {'VA'})
+        mu = np.array([float(wks.get(v.MU(el))) for el in region_els])
         num_phases = int(np.sum(wks.eq.Phase.squeeze() != ''))
         Y_values = wks.eq.Y.squeeze()
         no_internal_dof = np.all(np.isclose(Y_values, 1.0) | np.isnan(Y_values))
@@ -346,9 +388,12 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
     # ------------------------------------------------------------------ main
 
     def _assemble(self, hyp_res, iso_res, parameters, params_dict,
-                  row_off_hyp=0, row_off_iso=None, grid_GM=None, combo_off=0):
-        """Driving-force/weight assembly (reference semantics). Row offsets
-        select a walker's slice out of walker-major batched results."""
+                  row_off_hyp=None, row_off_iso=None, grid_GM=None, combo_off=0):
+        """Driving-force/weight assembly (reference semantics). hyp_res is a
+        dict keyed by prescribed-X count; iso_res by (phase, count). Row
+        offsets (same keys) select a walker's slice out of walker-major
+        batched results."""
+        row_off_hyp = row_off_hyp or {}
         row_off_iso = row_off_iso or {}
         driving_forces, weights = [], []
         for dg, data in enumerate(self.zpf_data):
@@ -362,7 +407,7 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                         continue
                     if job[0] == 'hyp':
                         rows.append(self._mu_with_underdetermined_rule(
-                            hyp_res, row_off_hyp + job[1]))
+                            hyp_res[job[1]], row_off_hyp.get(job[1], 0) + job[2]))
                     else:
                         rows.append(self._serial_hyperplane_mu(region, vtx, params_dict))
                 if rows:
@@ -379,7 +424,11 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                 for vi, vtx in enumerate(region.vertices):
                     job = self.df_jobs[(dg, pr, vi)]
                     if job[0] == 'iso':
-                        gm = float(iso_res[job[1]]['GM'][row_off_iso.get(job[1], 0) + job[2]])
+                        key = (job[1], job[2])
+                        r = row_off_iso.get(key, 0) + job[3]
+                        gm = float(iso_res[key]['GM'][r])
+                        if 'converged' in iso_res[key] and not bool(iso_res[key]['converged'][r]):
+                            gm = np.nan  # reference: failed solve -> NaN df
                         df = float(np.dot(target, vtx.composition) - gm)
                     elif (job[0] == 'sample' and grid_GM is not None
                           and self.sample_df == 'grid'):
@@ -407,28 +456,27 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
 
         grid = self._make_grid(params_dict)
 
-        hyp_res = None
-        if self._hyp_pts_raw is not None:
-            T, P, X, mask = self._hyp_pts_raw
+        hyp_res = {}
+        for nc, (T, P, X, mask) in self._hyp_pts_raw.items():
             prow = np.tile(parameters, (len(T), 1))
             pts = PointList(T=T, P=P, N=1.0, X=X, x_cond_mask=mask, params=prow)
             hull = point_hull(pts, grid, self.nonvacant, grid_T=self._unique_T)
-            hyp_res = self.solver.solve(pts, hull, grid, self.spec_row0,
-                                        self.state_variables, self.nonvacant,
-                                        grid_T=self._unique_T)
+            hyp_res[nc] = self.solver.solve(pts, hull, grid, self.spec_row0[nc],
+                                            self.state_variables, self.nonvacant,
+                                            grid_T=self._unique_T)
 
         iso_res = {}
-        for ph, (T, P, X, mask) in self._iso_pts_raw.items():
+        for (ph, nc), (T, P, X, mask) in self._iso_pts_raw.items():
             prow = np.tile(parameters, (len(T), 1))
             pts = PointList(T=T, P=P, N=1.0, X=X, x_cond_mask=mask,
                             phase_restrict=np.array([ph] * len(T), dtype=object),
                             params=prow)
             hull = point_hull(pts, grid, self.nonvacant, grid_T=self._unique_T)
             gfilt = self._filtered_grid(grid, ph)
-            iso_res[ph] = self.solver.solve(pts, hull, grid, self.spec_row0,
-                                            self.state_variables, self.nonvacant,
-                                            restrict_grid_views=gfilt,
-                                            grid_T=self._unique_T)
+            iso_res[(ph, nc)] = self.solver.solve(pts, hull, grid, self.spec_row0[nc],
+                                                  self.state_variables, self.nonvacant,
+                                                  restrict_grid_views=gfilt,
+                                                  grid_T=self._unique_T)
 
         self._ensure_grid_template()
         return self._assemble(hyp_res, iso_res, parameters, params_dict,
@@ -443,6 +491,11 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
         ``driving_forces(params_matrix[w])``.
         """
         params_matrix = np.atleast_2d(np.asarray(params_matrix, dtype=np.float64))
+        if len(self._nc_set) > 1:
+            # mixed prescribed-X counts (binary + ternary datasets in one
+            # fit): the walker-major fast path assumes one uniform batch
+            # shape, so evaluate per walker (still batched per launch).
+            return [self.driving_forces(p) for p in params_matrix]
         if len(params_matrix) > self.walker_chunk:
             out = []
             for cs in range(0, len(params_matrix), self.walker_chunk):
@@ -450,6 +503,7 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                     params_matrix[cs:cs + self.walker_chunk]))
             return out
         W = len(params_matrix)
+        nc0 = next(iter(self._nc_set)) if self._nc_set else 1
         if self.backend == 'cuda':
             self._ensure_grid_template()
             # device path: walker energies computed on device; ONE D2H of the
@@ -492,8 +546,8 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
 
         cuda = self.backend == 'cuda'
         hyp_res, n_hyp = None, 0
-        if self._hyp_pts_raw is not None:
-            pts, combo, n_hyp = self._walker_major(self._hyp_pts_raw, params_matrix, key='hyp')
+        if self._hyp_pts_raw.get(nc0) is not None:
+            pts, combo, n_hyp = self._walker_major(self._hyp_pts_raw[nc0], params_matrix, key='hyp')
             t = self._grid_tmpl
             buf = self._group_buffers('all')
             hull_X = buf['dX'] if cuda else t.X[0]
@@ -502,12 +556,12 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                                      t.Phase[0], t.Y[0], self.nonvacant)
             gm_all = grid.GM  # host copy (contiguous) for cpp block pointers
             blocks = _blocks_for('all', gm_all)
-            hyp_res = self.solver.solve(pts, hull, grid, self.spec_row0,
+            hyp_res = self.solver.solve(pts, hull, grid, self.spec_row0[nc0],
                                         self.state_variables, self.nonvacant,
                                         combo_idx=combo, grid_blocks=blocks)
 
         iso_res, n_iso = {}, {}
-        for ph, raw in self._iso_pts_raw.items():
+        for (ph, _nc), raw in self._iso_pts_raw.items():
             pts, combo, n_ph = self._walker_major(raw, params_matrix, key=ph)
             pts.phase_restrict[:] = ph
             t = self._grid_tmpl
@@ -547,7 +601,7 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
                                          np.ascontiguousarray(t.Y[0][sel]),
                                          self.nonvacant)
             blocks = _blocks_for(ph, gm_f)
-            iso_res[ph] = self.solver.solve(pts, hull, grid, self.spec_row0,
+            iso_res[ph] = self.solver.solve(pts, hull, grid, self.spec_row0[nc0],
                                             self.state_variables, self.nonvacant,
                                             restrict_grid_views=gfilt,
                                             combo_idx=combo, grid_blocks=blocks)
@@ -564,9 +618,10 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
             except Exception:
                 pass
             out.append(self._assemble(
-                hyp_res, iso_res, pvec, params_dict,
-                row_off_hyp=w * n_hyp,
-                row_off_iso={ph: w * n for ph, n in n_iso.items()},
+                {nc0: hyp_res} if hyp_res is not None else {}, 
+                {(ph, nc0): r for ph, r in iso_res.items()}, pvec, params_dict,
+                row_off_hyp={nc0: w * n_hyp},
+                row_off_iso={(ph, nc0): w * n for ph, n in n_iso.items()},
                 grid_GM=grid.GM, combo_off=w * len(self._unique_T)))
         return out
 
