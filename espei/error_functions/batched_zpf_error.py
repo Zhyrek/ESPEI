@@ -656,7 +656,8 @@ def _swap_residual(stock_cls, batched_cls, backend):
 
 def enable_accelerated_backend(backend: str = 'c++',
                                replace_zpf_residual: bool = True,
-                               replace_thermochemical_residual: bool = True) -> None:
+                               replace_thermochemical_residual: bool = True,
+                               replace_activity_residual: bool = True) -> None:
     """Activate a pycalphad accelerated backend for this ESPEI process."""
     if not _ACCELERATED_PYCALPHAD:
         raise ImportError(
@@ -677,3 +678,7 @@ def enable_accelerated_backend(backend: str = 'c++',
             BatchedFixedConfigurationPropertyResidual)
         _swap_residual(FixedConfigurationPropertyResidual,
                        BatchedFixedConfigurationPropertyResidual, backend)
+    if replace_activity_residual:
+        from espei.error_functions.activity_error import ActivityResidual
+        from espei.error_functions.batched_activity_error import BatchedActivityResidual
+        _swap_residual(ActivityResidual, BatchedActivityResidual, backend)
