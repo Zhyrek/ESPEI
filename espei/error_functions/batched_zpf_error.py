@@ -23,8 +23,19 @@ import logging
 
 import numpy as np
 
-from pycalphad.gpu.ensemble import EnsemblePointBatcher
-from pycalphad.gpu.point_solver import PointList, point_hull, device_point_hull
+# The accelerated machinery ships with pycalphad's optional backends
+# (pip install pycalphad[cpp] / pycalphad[gpu]). This module must import
+# cleanly against stock pycalphad (ESPEI's CI and default installs), so the
+# classes degrade to a clear error at instantiation instead of breaking
+# collection/imports.
+try:
+    from pycalphad.gpu.ensemble import EnsemblePointBatcher
+    from pycalphad.gpu.point_solver import PointList, point_hull, device_point_hull
+    _ACCELERATED_PYCALPHAD = True
+except ImportError:  # stock pycalphad without the accelerated backends
+    _ACCELERATED_PYCALPHAD = False
+    EnsemblePointBatcher = object
+    PointList = point_hull = device_point_hull = None
 
 from espei.error_functions.residual_base import ResidualFunction, residual_function_registry
 from espei.error_functions.zpf_error import ZPFResidual
@@ -69,6 +80,12 @@ class BatchedZPFCalculator(EnsemblePointBatcher):
 
     def __init__(self, zpf_data, param_names, pdens=60, verbose=False,
                  backend='cpp', walker_chunk=64, sample_df='grid'):
+        if not _ACCELERATED_PYCALPHAD:
+            raise ImportError(
+                "BatchedZPFCalculator requires a pycalphad build with the "
+                "accelerated backends (pip install pycalphad[cpp] or "
+                "pycalphad[gpu]); the installed pycalphad has no "
+                "pycalphad.gpu package")
         self.zpf_data = zpf_data
         self.sample_df = sample_df
         region0 = zpf_data[0]['phase_regions'][0]
@@ -620,6 +637,10 @@ class BatchedZPFResidual(ZPFResidual):
 def enable_accelerated_backend(backend: str = 'c++',
                                replace_zpf_residual: bool = True) -> None:
     """Activate a pycalphad accelerated backend for this ESPEI process."""
+    if not _ACCELERATED_PYCALPHAD:
+        raise ImportError(
+            "enable_accelerated_backend requires a pycalphad build with the "
+            "accelerated backends (pip install pycalphad[cpp] or pycalphad[gpu])")
     import pycalphad
     pycalphad.set_backend(backend)
     if replace_zpf_residual:
