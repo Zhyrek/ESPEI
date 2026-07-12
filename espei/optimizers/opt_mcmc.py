@@ -250,7 +250,17 @@ class EmceeOptimizer(OptimizerBase):
             # TODO: check that the shape is valid with the existing parameters
         else:
             chains = self.initialize_new_chains(initial_guess, chains_per_parameter, chain_std_deviation, deterministic)
-        sampler = emcee.EnsembleSampler(chains.shape[0], initial_guess.size, self.predict, kwargs=ctx, pool=self.scheduler)
+        # Whole-ensemble likelihood evaluation (accelerated pycalphad
+        # backends): ensemble-capable residuals evaluate every walker of a
+        # proposal half-batch in one batched launch set. Applies only when no
+        # user scheduler is configured; the pool reproduces predict() exactly.
+        pool = self.scheduler
+        try:
+            from espei.optimizers.ensemble_pool import maybe_ensemble_pool
+            pool = maybe_ensemble_pool(self.scheduler, ctx) or self.scheduler
+        except ImportError:
+            pass
+        sampler = emcee.EnsembleSampler(chains.shape[0], initial_guess.size, self.predict, kwargs=ctx, pool=pool)
         if deterministic:
             from espei.rstate import numpy_rstate
             sampler.random_state = numpy_rstate
