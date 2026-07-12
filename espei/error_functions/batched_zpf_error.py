@@ -607,6 +607,15 @@ class BatchedZPFResidual(ZPFResidual):
         self._symbols_to_fit = [str(s) for s in symbols_to_fit]
         self._batched = None
 
+    def __getstate__(self):
+        # Dask/multiprocessing pickle residual objects to workers; the built
+        # calculator holds ctypes/CUDA handles that cannot cross process
+        # boundaries. Drop it — each worker rebuilds lazily from the
+        # disk-cached compiled kernels (cheap after the first build).
+        state = self.__dict__.copy()
+        state['_batched'] = None
+        return state
+
     @property
     def batched(self):
         if self._batched is None:
@@ -641,8 +650,12 @@ def enable_accelerated_backend(backend: str = 'c++',
         raise ImportError(
             "enable_accelerated_backend requires a pycalphad build with the "
             "accelerated backends (pip install pycalphad[cpp] or pycalphad[gpu])")
+    import os
     import pycalphad
     pycalphad.set_backend(backend)
+    # also export for child processes (dask workers inherit the environment,
+    # and pycalphad.get_backend falls back to PYCALPHAD_BACKEND)
+    os.environ['PYCALPHAD_BACKEND'] = backend
     if replace_zpf_residual:
         reg = residual_function_registry._registered_residual_functions
         for i, cls in enumerate(reg):
