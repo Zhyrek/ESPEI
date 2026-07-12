@@ -643,8 +643,20 @@ class BatchedZPFResidual(ZPFResidual):
                                               data_weight=self.weight)
 
 
+def _swap_residual(stock_cls, batched_cls, backend):
+    reg = residual_function_registry._registered_residual_functions
+    for i, cls in enumerate(reg):
+        if cls is stock_cls:
+            reg[i] = batched_cls
+            _log.info("%s replaced by %s (%s backend)",
+                      stock_cls.__name__, batched_cls.__name__, backend)
+            return
+    residual_function_registry.register(batched_cls)
+
+
 def enable_accelerated_backend(backend: str = 'c++',
-                               replace_zpf_residual: bool = True) -> None:
+                               replace_zpf_residual: bool = True,
+                               replace_thermochemical_residual: bool = True) -> None:
     """Activate a pycalphad accelerated backend for this ESPEI process."""
     if not _ACCELERATED_PYCALPHAD:
         raise ImportError(
@@ -657,10 +669,11 @@ def enable_accelerated_backend(backend: str = 'c++',
     # and pycalphad.get_backend falls back to PYCALPHAD_BACKEND)
     os.environ['PYCALPHAD_BACKEND'] = backend
     if replace_zpf_residual:
-        reg = residual_function_registry._registered_residual_functions
-        for i, cls in enumerate(reg):
-            if cls is ZPFResidual:
-                reg[i] = BatchedZPFResidual
-                _log.info("ZPFResidual replaced by BatchedZPFResidual (%s backend)", backend)
-                return
-        residual_function_registry.register(BatchedZPFResidual)
+        _swap_residual(ZPFResidual, BatchedZPFResidual, backend)
+    if replace_thermochemical_residual:
+        from espei.error_functions.non_equilibrium_thermochemical_error import (
+            FixedConfigurationPropertyResidual)
+        from espei.error_functions.batched_thermochemical_error import (
+            BatchedFixedConfigurationPropertyResidual)
+        _swap_residual(FixedConfigurationPropertyResidual,
+                       BatchedFixedConfigurationPropertyResidual, backend)
