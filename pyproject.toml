@@ -45,7 +45,11 @@ dependencies = [
     "symengine>=0.9",
     "tinydb>=4",
 ]
-dynamic = ["version"]
+# Static version (fork policy): dynamic setuptools_scm versioning reports
+# 0.0.0 whenever the plugin cannot run (tag-less snapshots,
+# --no-build-isolation builds without setuptools_scm installed). The
+# branch is based on upstream master after the 0.9.1 release.
+version = "0.9.1.post1"
 
 [project.urls]
 Homepage = "https://espei.org/"
@@ -99,9 +103,6 @@ testpaths = [
     "espei",
     "tests",
 ]
-
-[tool.setuptools_scm]
-
 [tool.coverage.run]
 # Only consider coverage for these packages:
 source_pkgs = [
